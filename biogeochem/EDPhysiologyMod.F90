@@ -20,8 +20,6 @@ module EDPhysiologyMod
   use FatesInterfaceTypesMod, only    : hlm_use_nocomp
   use EDParamsMod           , only    : crop_lu_pft_vector
   use EDParamsMod           , only    : GetNVegLayers
-  use FatesInterfaceTypesMod, only    : hlm_nitrogen_spec
-  use FatesInterfaceTypesMod, only    : hlm_phosphorus_spec
   use FatesInterfaceTypesMod, only    : hlm_use_tree_damage
   use FatesInterfaceTypesMod, only : hlm_use_ed_prescribed_phys
   use FatesConstantsMod, only    : r8 => fates_r8
@@ -34,6 +32,8 @@ module EDPhysiologyMod
   use FatesConstantsMod, only    : megajoules_per_joule
   use FatesConstantsMod, only    : mpa_per_mm_suction
   use FatesConstantsMod, only    : g_per_kg
+  use FatesConstantsMod, only    : ha_per_m2
+  use FatesConstantsMod, only    : days_per_sec
   use FatesConstantsMod, only    : ndays_per_year
   use FatesConstantsMod, only    : nocomp_bareground
   use FatesConstantsMod, only    : nocomp_bareground_land
@@ -98,7 +98,6 @@ module EDPhysiologyMod
   use shr_log_mod           , only : errMsg => shr_log_errMsg
   use FatesGlobals          , only : fates_log
   use FatesGlobals          , only : endrun => fates_endrun
-  use EDParamsMod           , only : fates_mortality_disturbance_fraction
   use EDParamsMod           , only : q10_mr
   use EDParamsMod           , only : q10_froz
   use EDParamsMod           , only : logging_export_frac
@@ -119,8 +118,8 @@ module EDPhysiologyMod
   use FatesAllometryMod  , only : carea_allom
   use FatesAllometryMod  , only : CheckIntegratedAllometries
   use FatesAllometryMod, only : set_root_fraction
-  use PRTGenericMod, only : prt_carbon_allom_hyp
-  use PRTGenericMod, only : prt_cnp_flex_allom_hyp
+  use PRTGenericMod, only : carbon_only
+  use PRTGenericMod, only : carbon_nitrogen_phosphorus
   use PRTGenericMod, only : prt_vartypes
   use PRTGenericMod, only : leaf_organ
   use PRTGenericMod, only : sapw_organ, struct_organ
@@ -148,7 +147,8 @@ module EDPhysiologyMod
   use PRTInitParamsFatesMod, only : NewRecruitTotalStoichiometry
   use FatesInterfaceTypesMod, only : hlm_use_luh
   use FatesInterfaceTypesMod, only : hlm_regeneration_model
-
+  
+  
   implicit none
   private
 
@@ -159,7 +159,6 @@ module EDPhysiologyMod
   public :: calculate_SP_properties
   public :: recruitment
   public :: ZeroLitterFluxes
-
   public :: ZeroAllocationRates
   public :: PreDisturbanceLitterFluxes
   public :: PreDisturbanceIntegrateLitter
@@ -168,7 +167,7 @@ module EDPhysiologyMod
   public :: UpdateRecruitL2FR
   public :: UpdateRecruitStoicH
   public :: SetRecruitL2FR
-  
+
   logical, parameter :: debug  = .false. ! local debug flag
   character(len=*), parameter, private :: sourcefile = &
        __FILE__
@@ -197,6 +196,7 @@ module EDPhysiologyMod
                                                       !    a residual amount of leaves, which may create
                                                       !    computational problems. The current threshold
                                                       !    is the same used in ED-2.2.
+
   ! ============================================================================
 
 contains
@@ -253,15 +253,11 @@ contains
     return
   end subroutine ZeroAllocationRates
 
-  ! ============================================================================
-  
-  subroutine GenerateDamageAndLitterFluxes( csite, cpatch, bc_in )
+  subroutine GenerateDamageAndLitterFluxes( csite, cpatch )
 
     ! Arguments
     type(ed_site_type)  :: csite
     type(fates_patch_type) :: cpatch
-    type(bc_in_type), intent(in) :: bc_in
-    
 
     ! Locals
     type(fates_cohort_type), pointer :: ccohort    ! Current cohort
@@ -281,27 +277,34 @@ contains
     real(r8) :: repro_loss       ! "" [kg]
     real(r8) :: sapw_loss        ! "" [kg]
     real(r8) :: store_loss       ! "" [kg]
-    real(r8) :: struct_loss      ! "" [kg]       
+    real(r8) :: struct_loss      ! "" [kg]
     real(r8) :: dcmpy_frac       ! fraction of mass going to each decomposition pool
-    real(r8) :: SF_val_CWD_frac_adj(4) !SF_val_CWD_frac adjusted based on cohort dbh 
-    
+    real(r8) :: SF_val_CWD_frac_adj(4) !SF_val_CWD_frac adjusted based on cohort dbh
+
     if(hlm_use_tree_damage .ne. itrue) return
 
     if(.not.damage_time) return
 
     ccohort => cpatch%tallest
     do while (associated(ccohort))
-
+       
        ! Ignore damage to new plants and non-woody plants
-       if(prt_params%woody(ccohort%pft)==ifalse  ) cycle
-       if(ccohort%isnew ) cycle
+       if(prt_params%woody(ccohort%pft)==ifalse  ) then
+          ccohort => ccohort%shorter
+          cycle
+       end if
 
-       associate( ipft     => ccohort%pft, & 
+       if(ccohort%isnew ) then
+          ccohort => ccohort%shorter
+          cycle
+       end if
+       
+       associate( ipft     => ccohort%pft, &
                   agb_frac => prt_params%allom_agb_frac(ccohort%pft), &
                   branch_frac => param_derived%branch_frac(ccohort%pft))
-         
+
        do_dclass: do cd = ccohort%crowndamage+1, nlevdamage
-          
+
           call GetDamageFrac(ccohort%crowndamage, cd, ipft, cd_frac)
 
           ! now to get the number of damaged trees we multiply by damage frac
@@ -313,7 +316,7 @@ contains
              ! Create a new damaged cohort
              allocate(ndcohort)  ! new cohort surviving but damaged
              if(hlm_use_planthydro.eq.itrue) call InitHydrCohort(csite,ndcohort)
-             
+
              ! Initialize the PARTEH object and point to the
              ! correct boundary condition fields
              ndcohort%prt => null()
@@ -321,37 +324,37 @@ contains
              call InitPRTObject(ndcohort%prt)
              call ndcohort%InitPRTBoundaryConditions()
              call ndcohort%ZeroValues()
-             
-             ! nc_canopy_d is the new cohort that gets damaged 
+
+             ! nc_canopy_d is the new cohort that gets damaged
              call ccohort%Copy(ndcohort)
-             
+
              ! new number densities - we just do damaged cohort here -
              ! undamaged at the end of the cohort loop once we know how many damaged to
              ! subtract
-             
+
              ndcohort%n = num_trees_cd
              ndcohort%crowndamage = cd
 
              ! Remove these trees from the donor cohort
              ccohort%n = ccohort%n - num_trees_cd
-             
-             ! update crown area here - for cohort fusion and canopy organisation below 
+
+             ! update crown area here - for cohort fusion and canopy organisation below
              call carea_allom(ndcohort%dbh, ndcohort%n, csite%spread, &
                   ipft, ndcohort%crowndamage, ndcohort%c_area)
-             
+
              call GetCrownReduction(cd-ccohort%crowndamage, crown_loss_frac)
 
              do_element: do el = 1, num_elements
-                
+
                 litt => cpatch%litter(el)
                 elflux_diags => csite%flux_diags%elem(el)
-                
+
                 ! Reduce the mass of the newly damaged cohort
                 ! Fine-roots are not damaged as of yet
                 ! only above-ground sapwood,structure and storage in
                 ! branches is damaged/removed
                 branch_loss_frac = crown_loss_frac * branch_frac * agb_frac
-                
+
                 leaf_loss = ndcohort%prt%GetState(leaf_organ,element_list(el))*crown_loss_frac
                 repro_loss = ndcohort%prt%GetState(repro_organ,element_list(el))*crown_loss_frac
                 sapw_loss = ndcohort%prt%GetState(sapw_organ,element_list(el))*branch_loss_frac
@@ -362,7 +365,7 @@ contains
                 ! Transfer the biomass from the cohort's
                 ! damage to the litter input fluxes
                 ! ------------------------------------------------------
-    
+
                 do dcmpy=1,ndcmpy
                    dcmpy_frac = GetDecompyFrac(ipft,leaf_organ,dcmpy)
                    litt%leaf_fines_in(dcmpy) = litt%leaf_fines_in(dcmpy) + &
@@ -373,7 +376,7 @@ contains
                 elflux_diags%surf_fine_litter_input(ipft) = &
                      elflux_diags%surf_fine_litter_input(ipft) +  &
                      (store_loss+leaf_loss+repro_loss) * ndcohort%n
-                
+
                 call adjust_SF_CWD_frac(ndcohort%dbh,ncwd,SF_val_CWD_frac,SF_val_CWD_frac_adj)
 
                 do c = 1,ncwd
@@ -381,12 +384,12 @@ contains
                         (sapw_loss + struct_loss) * &
                         SF_val_CWD_frac_adj(c) * ndcohort%n / &
                         cpatch%area
-                   
+
                    elflux_diags%cwd_ag_input(c)  = elflux_diags%cwd_ag_input(c) + &
                         (struct_loss + sapw_loss) * &
                         SF_val_CWD_frac_adj(c) * ndcohort%n
                 end do
-                
+
              end do do_element
 
              ! Applying the damage to the cohort, does not need to happen
@@ -396,14 +399,14 @@ contains
              call PRTDamageLosses(ndcohort%prt, sapw_organ, branch_loss_frac)
              call PRTDamageLosses(ndcohort%prt, store_organ, branch_loss_frac)
              call PRTDamageLosses(ndcohort%prt, struct_organ, branch_loss_frac)
-                                
-             
+
+
              !----------- Insert new cohort into the linked list
              ! This list is going tall to short, lets add this new
              ! cohort into a taller position so we don't hit it again
              ! as the loop traverses
              ! --------------------------------------------------------------!
-             
+
              ndcohort%shorter => ccohort
              if(associated(ccohort%taller))then
                 ndcohort%taller => ccohort%taller
@@ -413,7 +416,7 @@ contains
                 ndcohort%taller => null()
              endif
              ccohort%taller => ndcohort
-             
+
           end if if_numtrees
 
        end do do_dclass
@@ -421,13 +424,13 @@ contains
        end associate
        ccohort => ccohort%shorter
     enddo
-    
+
     return
   end subroutine GenerateDamageAndLitterFluxes
 
   ! ============================================================================
 
-  subroutine PreDisturbanceLitterFluxes( currentSite, currentPatch, bc_in )
+  subroutine PreDisturbanceLitterFluxes( currentSite, currentPatch, bc_in, bc_out )
 
     ! -----------------------------------------------------------------------------------
     !
@@ -435,8 +438,7 @@ contains
     ! associated with seed turnover, seed influx, litterfall from live and
     ! dead plants, germination, and fragmentation.
     !
-    ! At this time we do not have explicit herbivory, and burning losses to litter
-    ! are handled elsewhere.
+    ! Herbivory is handled here. burning losses to litter are handled elsewhere.
     !
     ! Note: The processes conducted here DO NOT handle litter fluxes associated
     !       with disturbance.  Those fluxes are handled elsewhere (EDPatchDynamcisMod)
@@ -450,6 +452,7 @@ contains
     type(ed_site_type), intent(inout)  :: currentSite
     type(fates_patch_type), intent(inout) :: currentPatch
     type(bc_in_type), intent(in)       :: bc_in
+    type(bc_out_type), intent(inout)   :: bc_out
 
     !
     ! !LOCAL VARIABLES:
@@ -469,30 +472,31 @@ contains
                   diag => currentSite%flux_diags%elem(el))
 
          ! Calculate loss rate of viable seeds to litter
-         call SeedDecay(litt, currentPatch, bc_in)
+         call SeedDecay(litt, currentPatch)
          
          ! Calculate seed germination rate, the status flags prevent
          ! germination from occuring when the site is in a drought
          ! (for drought deciduous) or too cold (for cold deciduous)
-         call SeedGermination(litt, currentSite%phen_status(1:numpft), bc_in, currentPatch)
-         
+
+         call SeedGermination(litt, currentSite%phen_status(1:numpft), currentPatch)
+
          ! Send fluxes from newly created litter into the litter pools
          ! This litter flux is from non-disturbance inducing mortality, as well
          ! as litter fluxes from live trees
          call CWDInput(currentSite, currentPatch, litt,bc_in)
-         
+
          ! Only calculate fragmentation flux over layers that are active
          ! (RGK-Mar2019) SHOULD WE MAX THIS AT 1? DONT HAVE TO
-         
+
          nlev_eff_decomp = max(bc_in%max_rooting_depth_index_col, 1)
          call CWDOut(litt,currentPatch%fragmentation_scaler,nlev_eff_decomp)
-         
+
          ! Fragmentation flux to soil decomposition model [kg/site/day]
          site_mass%frag_out = site_mass%frag_out + currentPatch%area * &
               ( sum(litt%ag_cwd_frag) + sum(litt%bg_cwd_frag) + &
               sum(litt%leaf_fines_frag) + sum(litt%root_fines_frag) + &
               sum(litt%seed_decay) + sum(litt%seed_germ_decay))
-         
+
          ! Track total seed decay diagnostic in [kg/m2/day]
          diag%tot_seed_turnover = diag%tot_seed_turnover + &
               (sum(litt%seed_decay) + sum(litt%seed_germ_decay))*currentPatch%area*area_inv
@@ -538,6 +542,7 @@ contains
     integer :: nlevsoil    ! number of soil layers
     integer :: ilyr        ! soil layer loop counter
     integer :: dcmpy       ! decomposability index
+    real(r8) :: net_seed_available  ! Available seed after inputs and decay
 
     do el = 1, num_elements
 
@@ -547,15 +552,20 @@ contains
        ! -----------------------------------------------------------------------------------
 
        do pft = 1,numpft
-          litt%seed(pft) = litt%seed(pft) + &
-               litt%seed_in_local(pft) +   &
-               litt%seed_in_extern(pft) -  &
-               litt%seed_decay(pft) -      &
-               litt%seed_germ_in(pft)
 
-          ! Note that the recruitment scheme will use seed_germ
-          ! for its construction costs.
-          litt%seed_germ(pft) = litt%seed_germ(pft) + &
+         ! Calculate net available seed after inputs and decay
+         net_seed_available = litt%seed(pft) + litt%seed_in_local(pft) + &
+            litt%seed_in_extern(pft) - litt%seed_decay(pft)
+
+         ! Cap germination at available seed to prevent negative seed pool
+         litt%seed_germ_in(pft) = min(litt%seed_germ_in(pft), net_seed_available)
+
+         ! Update pools 
+         litt%seed(pft) = net_seed_available - litt%seed_germ_in(pft)
+
+         ! Note that the recruitment scheme will use seed_germ
+         ! for its construction costs.
+         litt%seed_germ(pft) = litt%seed_germ(pft) + &
                litt%seed_germ_in(pft) - &
                litt%seed_germ_decay(pft)
 
@@ -663,7 +673,7 @@ contains
     real(r8) :: target_c_area
 
     real(r8) :: pft_leaf_lifespan         ! Leaf lifespan of each PFT [years]
-    real(r8) :: leaf_long                 ! temporary leaf lifespan before accounting for deciduousness 
+    real(r8) :: leaf_long                 ! temporary leaf lifespan before accounting for deciduousness
     !----------------------------------------------------------------------
 
     currentPatch => currentSite%youngest_patch
@@ -724,7 +734,7 @@ contains
           else
              leaf_long = sum(prt_params%leaf_long_ustory(ipft,:))
           end if
-          
+
 
           ! PFT-level maximum SLA value, even if under a thick canopy (same units as slatop)
           sla_max = prt_params%slamax(ipft)
@@ -756,7 +766,7 @@ contains
                 kn = DecayCoeffVcmax(currentCohort%vcmax25top, &
                      prt_params%leafn_vert_scaler_coeff1(ipft), &
                      prt_params%leafn_vert_scaler_coeff2(ipft))
-                
+
                 ! Nscaler value at leaf level z
                 nscaler_levleaf = exp(-kn * cumulative_lai)
                 ! Sla value at leaf level z after nitrogen profile scaling (m2/gC)
@@ -817,7 +827,7 @@ contains
                 ! Check leaf cost against the yearly net uptake for that cohort leaf layer
                 if (currentCohort%year_net_uptake(z) < currentCohort%leaf_cost) then
                    ! Make sure the cohort trim fraction is great than the pft trim limit
-                   if (currentCohort%canopy_trim > EDPftvarcon_inst%trim_limit(ipft)) then
+                   if (currentCohort%canopy_trim > (EDPftvarcon_inst%trim_limit(ipft) + EDPftvarcon_inst%trim_inc(ipft))) then
 
                       ! keep trimming until none of the canopy is in negative carbon balance.
                       if (currentCohort%height > EDPftvarcon_inst%hgt_min(ipft)) then
@@ -866,11 +876,14 @@ contains
                 optimum_trim = (nnu_clai_b(1,1) / cumulative_lai_cohort) * initial_trim
 
                 ! Determine if the optimum trim value makes sense.  The smallest cohorts tend to have unrealistic fits.
-                if (optimum_trim > 0. .and. optimum_trim < 1.) then
+                if (optimum_trim > EDPftvarcon_inst%trim_limit(ipft) .and. optimum_trim < 1.) then
                    currentCohort%canopy_trim = optimum_trim
 
                    trimmed = .true.
 
+                else if (optimum_trim <= EDPftvarcon_inst%trim_limit(ipft)) then
+                   currentCohort%canopy_trim = EDPftvarcon_inst%trim_limit(ipft)
+                   trimmed = .true.
                 endif
              endif
           endif
@@ -903,8 +916,7 @@ contains
     ! Phenology.
     !
     ! !USES:
-    use FatesConstantsMod, only : tfrz => t_water_freeze_k_1atm
-    use EDBtranMod, only  : check_layer_water
+
     !
     ! !ARGUMENTS:
     type(ed_site_type), intent(inout), target :: currentSite
@@ -929,8 +941,8 @@ contains
     real(r8) :: elongf_prev       ! Elongation factor from previous time
     real(r8) :: elongf_1st        ! First guess for elongation factor
     integer  :: ndays_pft_leaf_lifespan ! PFT life span of drought deciduous [days].
-                                        !    This is the shortest between the PFT leaf 
-                                        !    lifespan and the maximum lifespan of drought 
+                                        !    This is the shortest between the PFT leaf
+                                        !    lifespan and the maximum lifespan of drought
                                         !    deciduous (see parameter decid_leaf_long_max
                                         !    at the beginning of this file).
 
@@ -962,14 +974,14 @@ contains
                                         !   on the sign. If positive, these are soil
                                         !   volumetric water content [m3/m3]. If negative,
                                         !   the values are soil matric potential [mm]. Not
-                                        !   used for non-deciduous plants. Ignored for 
+                                        !   used for non-deciduous plants. Ignored for
                                         !   non-deciduous plants.
-     real(r8) :: phen_moist_threshold   ! For semi-deciduous, this is the threshold above 
+     real(r8) :: phen_moist_threshold   ! For semi-deciduous, this is the threshold above
                                         !    which flushing will be complete.  This depends
                                         !    on the sign. If positive, these are soil
                                         !    volumetric water content [m3/m3]. If negative,
                                         !    the values are soil matric potential [mm].
-                                        !    Ignored for hard-deciduous and evergreen 
+                                        !    Ignored for hard-deciduous and evergreen
                                         !    plants.
 
     ! Logical tests to make code more readable
@@ -1017,7 +1029,6 @@ contains
        growing_season = hlm_day_of_year >= gddstart .or.  hlm_day_of_year <= gddend
     end if
 
-
     ! Count the number of chilling days over a seasonal window.
     ! For comparing against GDD, we start calculating chilling
     ! in the late autumn.
@@ -1025,17 +1036,17 @@ contains
     if (hlm_day_of_year == ncdstart)then
        currentSite%nchilldays(1:numpft) = 0
     endif
-    !
+
     ! reset GDD on set dates
     if (hlm_day_of_year == gddstart)then
        currentSite%grow_deg_days(1:numpft) = 0._r8
     endif
 
-
     !---~---
     !   Loop through every PFT to assign the elongation factor. 
     ! Add PFT loop to account for different parameters and PFT-specific rooting depth profiles.
     !---~---
+
     pft_elong_loop: do ipft=1,numpft
        ! Copy values to a local variable to make code more legible.
        phen_gddthresh_a       = prt_params%phen_gddthresh_a      (ipft)
@@ -1050,55 +1061,53 @@ contains
        phen_drought_threshold = prt_params%phen_drought_threshold(ipft)
        phen_moist_threshold   = prt_params%phen_moist_threshold  (ipft)
 
-
-       ! PFT leaf lifespan in days. This is the shortest between the leaf longevity
-       ! (defined as a PFT parameter) and the maximum canopy leaf life span allowed
-       ! for drought deciduous (local parameter). The sum term accounts for the
-       ! total leaf life span of this cohort.
-       ! Note we only use canopy leaf lifespan here and assume that understory cohorts
-       ! would  behave the same as canopy cohorts with regards to phenology. 
-       ndays_pft_leaf_lifespan = &
-          nint(ndays_per_year*min(decid_leaf_long_max,sum(prt_params%leaf_long(ipft,:))))
-
-
-       ! Accumulate growing/chilling days after start of counting period
-       if (temp_in_C  <  phen_chilltemp) then
-          currentSite%nchilldays(ipft) = currentSite%nchilldays(ipft) + 1
-       end if
-
-       ! GDD accumulation function, which also depends on chilling days.
-       !  -68 + 638 * (-0.001 * ncd)
-       gdd_threshold = phen_gddthresh_a + &
-          phen_gddthresh_b * exp(phen_gddthresh_c*real(currentSite%nchilldays(ipft),r8))
-
-       ! Count number of days for leaves off
-       ncolddays = count(currentSite%vegtemp_memory(1:num_vegtemp_mem) < phen_coldtemp)
-
-       !    Accumulate the GDD using daily mean temperatures. For now, we only accumulate GDD
-       ! when plants are leafless and when this is the growing season. This may change in
-       ! future pull requests.
-       if ( temp_in_C > phen_gddtemp .and. &                                                        ! Warm day
-            any( currentSite%phen_status(ipft) == [phen_cstat_tempoff,phen_cstat_timeoff] ) .and. & ! PFT is dormant
-            growing_season) then                                                                    ! Growing season
-          currentSite%grow_deg_days(ipft) = currentSite%grow_deg_days(ipft) + temp_in_C - phen_gddtemp
-       end if
-
-
-
+     
 
        !---~---
-       !   We update values relevant for phenology controls, but we do not update leaf
-       ! phenology until the memory variables are fully populated.
+       !   COLD (SEASON) DECIDUOUS
        !---~---
-       case_past_spinup: select case(prt_params%phen_leaf_habit(ipft))
+       case_cold_phen: select case (prt_params%phen_leaf_habit(ipft))
        case (ihard_season_decid)
+          
+          ! Accumulate growing/chilling days after start of counting period
+          if (temp_in_C  <  phen_chilltemp) then
+             currentSite%nchilldays(ipft) = currentSite%nchilldays(ipft) + 1
+          end if
+          
+          ! GDD accumulation function, which also depends on chilling days.
+          !  -68 + 638 * (-0.001 * ncd)
+          gdd_threshold = phen_gddthresh_a + &
+               phen_gddthresh_b * exp(phen_gddthresh_c*real(currentSite%nchilldays(ipft),r8))
+          
+          ! Count number of days for leaves off
+          ncolddays = count(currentSite%vegtemp_memory(1:num_vegtemp_mem) < phen_coldtemp)
+          
+          !    Accumulate the GDD using daily mean temperatures. For now, we only accumulate GDD
+          ! when plants are leafless and when this is the growing season. This may change in
+          ! future pull requests.
+          if ( temp_in_C > phen_gddtemp .and. &                                                        ! Warm day
+               any( currentSite%phen_status(ipft) == [phen_cstat_tempoff,phen_cstat_timeoff] ) .and. & ! PFT is dormant
+               growing_season) then                                                                    ! Growing season
+             currentSite%grow_deg_days(ipft) = currentSite%grow_deg_days(ipft) + temp_in_C - phen_gddtemp
+          end if
+
+          ! RGK-PREVIOUS VERSION ZERO'D GDDs HERE.. DOES SEEM REDUNDANT
+          ! This logic is to prevent GDD accumulating after the leaves have fallen and before the
+          ! beginnning of the accumulation period, to prevend erroneous autumn leaf flushing.
+          ! We only do this after the first year to prevent odd behaviour.
+          !if ( ( model_day_int > ndays_per_year ) .and. &                 ! Past the first year
+          !     ( model_day_int > currentSite%leafoffdate(ipft) ) .and. &  ! Past the abscission date
+          !     ( .not. growing_season ) ) then                            ! Not in the growing season
+          !   currentSite%grow_deg_days(ipft) = 0._r8
+          !end if
+
           if (model_day_int <= num_vegtemp_mem) cycle pft_elong_loop
+
        case (ihard_stress_decid,isemi_stress_decid)
-          if (model_day_int <= numWaterMem    ) cycle pft_elong_loop
-       end select case_past_spinup
-       !---~---
-
-
+          
+          if (model_day_int <= numWaterMem) cycle pft_elong_loop
+          
+       end select case_cold_phen
 
 
        !---~---
@@ -1123,6 +1132,14 @@ contains
        ! Elongation factor from the previous step.
        elongf_prev = currentSite%elong_factor(ipft)
 
+       ! PFT leaf lifespan in days. This is the shortest between the leaf longevity
+       ! (defined as a PFT parameter) and the maximum canopy leaf life span allowed
+       ! for drought deciduous (local parameter). The sum term accounts for the
+       ! total leaf life span of this cohort.
+       ! Note we only use canopy leaf lifespan here and assume that understory cohorts
+       ! would  behave the same as canopy cohorts with regards to phenology. 
+       ndays_pft_leaf_lifespan = &
+            nint(ndays_per_year*min(decid_leaf_long_max,sum(prt_params%leaf_long(ipft,:))))
 
        !---~---
        !    Find elongation factors by comparing the temperature and moisture memories with thresholds. For each
@@ -1139,6 +1156,14 @@ contains
        !    the leaf biomass will be capped at 40% of the biomass the cohort would have if
        !    it were in well-watered conditions.
        !---~---
+
+
+       ! RGK: MIGHT BE WORTH HAVING SEPARATE SUBROUTINES,
+       !      ROUTINE IS TO TOO LONG TO FOLLOW
+       !      HARDSEASON_ELONG()
+       !      HARDSTRESS_ELONG()
+       !      SEMISTRESS_ELONG()
+       
        case_update_phen: select case(prt_params%phen_leaf_habit(ipft))
        case (ievergreen)
           !---~---
@@ -1149,6 +1174,7 @@ contains
           !---~---
           currentSite%phen_status (ipft) = phen_estat_evergreen
           currentSite%elong_factor(ipft) = 1.0_r8
+          
        case (ihard_season_decid)
           !---~---
           !   COLD (SEASON) DECIDUOUS
@@ -1160,9 +1186,6 @@ contains
           ! leafless if temperatures fail to exceed threshold or if temperature never drops
           ! below the threshold.
           !---~---
-
-
-
           !---~---
           !   Save some conditions in logical variables to simplify code below
           !---~---
@@ -1170,10 +1193,12 @@ contains
           exceed_min_on_period     = &
              any( currentSite%phen_status(ipft) == [phen_cstat_tempon,phen_cstat_timeon] ) .and. &
              ( currentSite%ndaysleafon(ipft) > phen_mindayson )
+
           ! Leaves have been "off" for longer than the minimum number of days.
           exceed_min_off_period    = &
              any( currentSite%phen_status(ipft) == [phen_cstat_tempoff,phen_cstat_timeoff] ) .and. &
              ( currentSite%ndaysleafoff(ipft) > phen_mindaysoff )
+
           !    Leaves have been "on" for longer than the leaf lifetime. Note that this is slightly different
           ! than the original code. This now uses the same logic as the drought deciduous, leaves should not
           ! last longer than their nominal leaf lifespan (unless the nominal leaf lifespan is more than one
@@ -1181,6 +1206,7 @@ contains
           prolonged_on_period      = &
              any( currentSite%phen_status(ipft)  == [phen_cstat_tempon,phen_cstat_timeon] )  .and. &
              ( currentSite%ndaysleafoff(ipft) >  ndays_pft_leaf_lifespan)
+          
           !    Last flushing was a very long time ago. For now we only force flushing when the last
           ! abscission event was thermally driven, so it remains consistent with the requirement of
           ! having cold nights for cold-deciduous plants to exist. This may be revised.
@@ -1189,6 +1215,7 @@ contains
              ( currentSite%ndaysleafoff(ipft) >  phen_mindaysoff     )                    .and. &
              ( currentSite%ndaysleafon(ipft)  >= ndays_per_year-dd_offon_toler )          .and. &
              ( currentSite%ndaysleafon(ipft)  <= ndays_per_year+dd_offon_toler )
+          
           !    Check whether GDD has exceeded the threshold for flushing or not. Currently we
           ! also check that there has been at least one chilling day in the counting period.
           ! This prevents tropical or warm climate plants that are "cold-deciduous" from ever
@@ -1200,17 +1227,20 @@ contains
           gdd_above_threshold = &
              ( currentSite%grow_deg_days(ipft) > gdd_threshold  ) .and. &
              ( currentSite%nchilldays(ipft) >= 1 )
+          
           !    Check whether there have been multiple cold days recently (except when it is
           ! very early in the simulation and the memory count has not been fully populated).
           colddays_above_threshold = ncolddays > phen_ncolddayslim
           !---~---
 
-
-
           !---~---
           !   Revision of the conditions, added an if/elseif/else structure to ensure only 
           ! up to one change occurs at any given time. 
           !---~---
+
+          !RGK: IS IT WORTH CHECKING THAT THESE FOLLOWING CONDITIONS ARE
+          !     MUTUALLY EXCLUSIVE?
+          
           cold_temp_ifelse: if ( exceed_min_off_period .and. gdd_above_threshold ) then
              !---~---
              ! LEAF ON: COLD DECIDUOUS,  THERMAL THRESHOLD EXCEEDED
@@ -1232,6 +1262,7 @@ contains
              currentSite%ndaysleafon  (ipft) = 0                 ! Reset time since flushing
              currentSite%grow_deg_days(ipft) = 0._r8             ! zero GDD for the rest of the year until counting season begins.
              if ( debug ) write(fates_log(),*) 'leaves on'
+             
           elseif ( last_flush_long_ago ) then
              !---~---
              ! LEAF ON: COLD DECIDUOUS, TIME OFF EXCEEDED
@@ -1283,8 +1314,6 @@ contains
           end if cold_temp_ifelse
           !---~---
 
-
-
           !---~---
           !   Assign elongation factors for cold-drought deciduous PFTs, which will be used
           ! to define the cohort status. These are "hard" cold-deciduous, so the value should
@@ -1304,8 +1333,8 @@ contains
           ! 
           !    Default ("hard") drought deciduous phenology. The decision on whether to 
           ! abscise (shed) or flush leaves is in principle defined by the soil moisture
-          ! in the rooting zone.  However, we must also account the time since last 
-          ! abscission or flushing event, to avoid excessive "flickering" of the leaf 
+          ! in the rooting zone.  However, we must also account the time since last
+          ! abscission or flushing event, to avoid excessive "flickering" of the leaf
           ! elongation factor if soil moisture is right at the threshold.
           !---~---
 
@@ -1398,7 +1427,6 @@ contains
              currentSite%elong_factor(ipft)  = 0.
           end if drought_smoist_ifelse
           !---~---
-
 
        case (isemi_stress_decid)
           !---~---
@@ -1553,7 +1581,6 @@ contains
 
     real(r8) :: fnrt_drop_fraction       ! Fine root relative drop fraction (0 = no drop, 1 = as much as leaves)
     real(r8) :: stem_drop_fraction       ! Stem drop relative fraction (0 = no drop, 1 = as much as leaves)
-    real(r8) :: l2fr                     ! Leaf to fineroot biomass multiplier 
 
     integer  :: ipft                     ! Plant functional type index
     real(r8), parameter :: leaf_drop_fraction  = 1.0_r8
@@ -1580,7 +1607,6 @@ contains
 
           fnrt_drop_fraction = prt_params%phen_fnrt_drop_fraction(ipft)
           stem_drop_fraction = prt_params%phen_stem_drop_fraction(ipft)
-          l2fr               = prt_params%allom_l2fr(ipft)
 
           ! MLO. To avoid duplicating code for drought and cold deciduous PFTs, we first
           !      check whether or not it's time to flush or time to shed leaves, then
@@ -1610,6 +1636,7 @@ contains
              is_shedding_time = &
                 any( currentSite%phen_status(ipft) == [phen_dstat_moistoff,phen_dstat_timeoff,phen_dstat_pshed] ) .and. &
                 any( currentCohort%status_coh == [leaves_on,leaves_shedding] )
+
           case (ievergreen)
              ! This PFT is not deciduous.
              is_flushing_time         = .false.
@@ -1618,15 +1645,15 @@ contains
 
 
 
-          ! Elongation factor for leaves is always the same as the site- and 
+          ! Elongation factor for leaves is always the same as the site- and
           ! PFT-dependent factor computed in subroutine phenology. For evergreen
-          ! PFTs, this value should be always 1.0. 
+          ! PFTs, this value should be always 1.0.
           currentCohort%efleaf_coh = currentSite%elong_factor(ipft)
 
           ! Find the effective "elongation factor" for fine roots and stems. The effective elongation
-          ! factor is a combination of the PFT leaf elongation factor (efleaf_coh) and the tissue drop 
+          ! factor is a combination of the PFT leaf elongation factor (efleaf_coh) and the tissue drop
           ! fraction relative to leaves (xxxx_drop_fraction). When xxxx_drop_fraction is 0, the biomass
-          ! of tissue xxxx will not be impacted by phenology. If xxxx_drop_fraction is 1, the biomass 
+          ! of tissue xxxx will not be impacted by phenology. If xxxx_drop_fraction is 1, the biomass
           ! of tissue xxxx will be as impacted by phenology as leaf biomass. Intermediate values will
           ! allow a more moderate impact of phenology in tissue xxxx relative to leaves.
           currentCohort%effnrt_coh = 1.0_r8 - (1.0_r8 - currentCohort%efleaf_coh ) * fnrt_drop_fraction
@@ -1637,7 +1664,7 @@ contains
           call bleaf(currentCohort%dbh,currentCohort%pft,currentCohort%crowndamage, &
                currentCohort%canopy_trim,currentCohort%efleaf_coh,target_leaf_c)
           call bfineroot(currentCohort%dbh,currentCohort%pft, &
-               currentCohort%canopy_trim,l2fr,currentCohort%effnrt_coh,target_fnrt_c)
+               currentCohort%canopy_trim,currentCohort%l2fr,currentCohort%effnrt_coh,target_fnrt_c)
           call bsap_allom(currentCohort%dbh,currentCohort%pft,currentCohort%crowndamage, &
                currentCohort%canopy_trim,currentCohort%efstem_coh,sapw_area,target_sapw_c)
           call bagw_allom(currentCohort%dbh,currentCohort%pft,currentCohort%crowndamage,&
@@ -1679,7 +1706,7 @@ contains
                    call PRTPhenologyFlush(currentCohort%prt, ipft, fnrt_organ, &
                                           store_c_transfer_frac*fnrt_deficit_c/total_deficit_c)
 
-                   ! MLO - stem_drop_fraction is a PFT parameter, do we really need this 
+                   ! MLO - stem_drop_fraction is a PFT parameter, do we really need this
                    !       check for woody/non-woody PFT?
                    if ( prt_params%woody(ipft) == ifalse ) then
                       call PRTPhenologyFlush(currentCohort%prt, ipft, sapw_organ, &
@@ -1709,7 +1736,7 @@ contains
 
              ! Find the effective fraction to drop. This fraction must be calculated every time
              ! because we must account for partial abscission. The simplest approach is to simply
-             ! use the ratio between the target and the original biomass of each pool. The 
+             ! use the ratio between the target and the original biomass of each pool. The
              ! max(tissue_c,nearzero) is overly cautious, because leaf_c = 0 would imply that
              ! leaves are already off, and this wouldn't be considered shedding time.
              eff_leaf_drop_fraction   = max( 0.0_r8, min( 1.0_r8,1.0_r8 - target_leaf_c   / max( leaf_c  , nearzero ) ) )
@@ -1915,13 +1942,13 @@ contains
     ! calculate leaf carbon from target treelai
     canopylai(:) = 0._r8
     leaf_c = leafc_from_treelai(tlai, tsai, pft, c_area, cohort_n, canopy_layer, vcmax25top)
-    
+
     ! check that the inverse calculation of leafc from treelai is the same as the
     ! standard calculation of treelai from leafc. Maybe can delete eventually?
 
     call tree_lai_sai(leaf_c, pft, c_area, cohort_n, canopy_layer, canopylai, vcmax25top, &
                           dbh, crown_damage, 1.0_r8, 1.0_r8, 11, check_treelai, dummy_treesai)
-    
+
     if (abs(tlai - check_treelai) > area_error_2) then !this is not as precise as nearzero
       write(fates_log(),*) 'error in validate treelai', tlai, check_treelai, tlai - check_treelai
       write(fates_log(),*) 'tree_lai inputs: ', pft, c_area, cohort_n, canopy_layer, vcmax25top
@@ -1961,7 +1988,7 @@ contains
     !  translates them into a FATES structure with one patch and one cohort per PFT.
     !  The leaf area of the cohort is modified each day to match that asserted by the HLM
 
-   
+
     ! ARGUMENTS
     type(fates_cohort_type), intent(inout), target :: currentCohort ! cohort object
     real(r8),                intent(in)            :: tlai          ! target leaf area index from SP inputs [m2/m2]
@@ -2009,7 +2036,7 @@ contains
   end subroutine assign_cohort_SP_properties
 
   ! =====================================================================================
-  
+
   subroutine SeedUpdate( currentSite )
 
     ! -----------------------------------------------------------------------------------
@@ -2026,9 +2053,10 @@ contains
 
     ! !USES:
     use EDTypesMod, only : area
-    use EDTypesMod, only : homogenize_seed_pfts
     use FatesInterfaceTypesMod, only : hlm_seeddisp_cadence
     use FatesInterfaceTypesMod, only : fates_dispersal_cadence_none
+    use FatesConstantsMod     , only : rsnbl_math_prec
+    use EDTypesMod           , only : dump_site
     !
     ! !ARGUMENTS
     type(ed_site_type), intent(inout), target  :: currentSite
@@ -2050,6 +2078,15 @@ contains
     integer  :: el                     ! loop counter for litter element types
     integer  :: element_id             ! element id consistent with parteh/PRTGenericMod.F90
 
+    logical, parameter  :: nocomp_seed_localization  = .true.  ! if nocomp is on, only send a given PFT's seeds to patches of that nocomp PFT
+    real(r8) :: nocomp_seed_scaling    ! scalar to handle case for nocomp_seed_localization
+    real(r8) :: seed_supply            ! external seed rain scalar to handle case for nocomp_seed_localization
+    real(r8) :: nocomp_patch_areas(0:numpft) ! vector of the total patch areas for each nocomp PFT (0 to numpft to have bareground patch too)
+    logical  :: is_orphan(1:numpft)     ! PFT has no valid destination seed pool this timestep
+    real(r8) :: orphan_seed_local      ! non-dispersed seed of an orphaned PFT [kg/site/day]
+    integer  :: dcmpy                  ! decomposability pool index
+    real(r8) :: dcmpy_frac             ! fraction of mass sent to each decomposability pool
+
     ! If the dispersal kernel is not turned on, keep the dispersal fraction at zero
     site_disp_frac(:) = 0._r8
     if (hlm_seeddisp_cadence .ne. fates_dispersal_cadence_none) then
@@ -2062,6 +2099,19 @@ contains
        element_id = element_list(el)
 
        site_mass => currentSite%mass_balance(el)
+
+       ! If we are in nocomp configuration and we are restricting each PFT's seeds to all fall
+       ! only on patches that allow that PFT to grow, then we need to add up all the patch areas
+       ! for each nocomp PFT to normalize the seed fluxes with later.
+       if (nocomp_seed_localization .and. hlm_use_nocomp .eq. itrue ) then
+          nocomp_patch_areas(0:numpft) = 0._r8
+          currentPatch => currentSite%oldest_patch
+          nocomp_patch_loop: do while (associated(currentPatch))
+             nocomp_patch_areas(currentPatch%nocomp_pft_label) = nocomp_patch_areas(currentPatch%nocomp_pft_label) &
+                                                                 + currentPatch%area
+             currentPatch => currentPatch%younger
+          end do nocomp_patch_loop
+       endif
 
        ! Loop over all patches and sum up the seed input for each PFT
        currentPatch => currentSite%oldest_patch
@@ -2086,7 +2136,7 @@ contains
              ! of seeds [kg] released by the plant, per the mass_fraction
              ! specified as input.  This routine will also remove the mass
              ! from the parteh state-variable.
-             
+
              call PRTReproRelease(currentCohort%prt,repro_organ,element_id, &
                   1.0_r8, seed_prod)
 
@@ -2104,13 +2154,6 @@ contains
           currentPatch => currentPatch%younger
        enddo seed_rain_loop
 
-       ! We can choose to homogenize seeds. This is simple, we just
-       ! add up all the seed from each pft at the site level, and then
-       ! equally distribute to the PFT pools
-       if ( homogenize_seed_pfts ) then
-          site_seed_rain(1:numpft) = sum(site_seed_rain(:))/real(numpft,r8)
-       end if
-
        ! Loop over all patches again and disperse the mixed seeds into the input flux
        ! arrays
        ! Loop over all patches and sum up the seed input for each PFT
@@ -2122,25 +2165,41 @@ contains
 
              if(currentSite%use_this_pft(pft).eq.itrue)then
 
+                ! special case: do we want to restrict each PFT's seeds to only go to patches with that nocomp PFT label?
+                ! If so, then use a normalization factor that is one over the nocomp patch fraction for all patches of
+                ! that PFT's nocomp label, and zero for all other patches.  If we don't do this, then just set scalar to one.
+                ! Similarly, only add external seed rain to a given PFT's nocomp patches
+                nocomp_seed_scaling = 1._r8
+                seed_supply = EDPftvarcon_inst%seed_suppl(pft)
+                if (nocomp_seed_localization .and. hlm_use_nocomp .eq. itrue ) then
+                   if (currentPatch%nocomp_pft_label .eq. pft) then
+                      nocomp_seed_scaling = AREA/nocomp_patch_areas(pft)
+                   else
+                      nocomp_seed_scaling = 0._r8
+                      seed_supply = 0._r8
+                   endif
+                endif
+
                 ! Seed input from local sources (within site).  Note that a fraction of the
                 ! internal seed rain is sent out to neighboring gridcells.
-                litt%seed_in_local(pft) = litt%seed_in_local(pft) + site_seed_rain(pft)*(1.0_r8-site_disp_frac(pft))/area ![kg/m2/day]
-
+                litt%seed_in_local(pft) = litt%seed_in_local(pft) + nocomp_seed_scaling * &
+                     (1.0_r8-site_disp_frac(pft)) * (site_seed_rain(pft)/area) ! site_seed_rain conversion from [kg/site/day -> kg/m2/day]
+                !
                 ! If we are using the Tree Recruitment Scheme (TRS) with or w/o seedling dynamics
                 if ( any(hlm_regeneration_model == [TRS_regeneration, TRS_no_seedling_dyn]) .and. &
                      prt_params%allom_dbh_maxheight(pft) > min_max_dbh_for_trees) then
-                   
-                   ! Send a fraction of reproductive carbon to litter to account for 
+
+                   ! Send a fraction of reproductive carbon to litter to account for
                    ! non-seed reproductive carbon (e.g. flowers, fruit, etc.)
-                   litt%seed_decay(pft) = litt%seed_in_local(pft) * (1.0_r8 - EDPftvarcon_inst%repro_frac_seed(pft)) 
-                   
+                   litt%seed_decay(pft) = litt%seed_in_local(pft) * (1.0_r8 - EDPftvarcon_inst%repro_frac_seed(pft))
+
                    ! Note: The default regeneration scheme sends all reproductive carbon to seed
                 end if !Use TRS
-                
+
                 ! If there is forced external seed rain, we calculate the input mass flux
                 ! from the different elements, using the mean stoichiometry of new
                 ! recruits for the current patch and lowest canopy position
-                
+
                 select case(element_id)
                 case(carbon12_element)
                    seed_stoich = 1._r8
@@ -2153,19 +2212,44 @@ contains
                    write(fates_log(), *) 'while defining forced external seed mass flux'
                    call endrun(msg=errMsg(sourcefile, __LINE__))
                 end select
-                
+
                 ! Seed input from external sources (user param seed rain, or dispersal model)
                 ! Include both prescribed seed_suppl and seed_in dispersed from neighbouring gridcells
-                seed_in_external = seed_stoich*(currentSite%seed_in(pft)/area + EDPftvarcon_inst%seed_suppl(pft)*years_per_day) ![kg/m2/day]
+                seed_in_external = seed_stoich * (seed_supply*years_per_day + currentSite%seed_in(pft)/area)  ![kg/m2/day]
                 litt%seed_in_extern(pft) = litt%seed_in_extern(pft) + seed_in_external
-                
+
                 ! Seeds entering externally [kg/site/day]
                 site_mass%seed_in = site_mass%seed_in + seed_in_external*currentPatch%area
-             end if !use this pft  
+             end if !use this pft
           enddo
 
           currentPatch => currentPatch%younger
        enddo seed_in_loop
+
+       ! Orphaned seed: a PFT can shed reproductive mass (via PRTReproRelease) even
+       ! after it was fused/removed last timestep, leaving no valid destination seed
+       ! pool. Route its non-dispersed portion to fine litter so mass is conserved.
+       is_orphan(1:numpft) = .false.
+       do pft = 1,numpft
+          if (nocomp_seed_localization .and. hlm_use_nocomp .eq. itrue) then
+             is_orphan(pft) = (nocomp_patch_areas(pft) < rsnbl_math_prec)
+          end if
+          if (is_orphan(pft) .and. site_seed_rain(pft) > rsnbl_math_prec) then
+             orphan_seed_local = site_seed_rain(pft) * (1.0_r8 - site_disp_frac(pft)) ! [kg/site/day]
+
+             currentPatch => currentSite%oldest_patch
+             do while (associated(currentPatch))
+                litt => currentPatch%litter(el)
+                do dcmpy = 1,ndcmpy
+                   dcmpy_frac = GetDecompyFrac(pft,leaf_organ,dcmpy)
+                   ! [kg/site/day] -> [kg/m2/day]; area-weighted so summed input equals orphan_seed_local
+                   litt%leaf_fines_in(dcmpy) = litt%leaf_fines_in(dcmpy) + &
+                        orphan_seed_local * dcmpy_frac / AREA
+                end do
+                currentPatch => currentPatch%younger
+             end do
+          end if
+       end do
 
        ! Determine the total site-level seed output for the current element and update the seed_out mass
        ! for each element loop since the site_seed_rain is resent and updated for each element loop iteration
@@ -2173,7 +2257,7 @@ contains
           site_mass%seed_out = site_mass%seed_out + site_seed_rain(pft)*site_disp_frac(pft) ![kg/site/day]
           currentSite%seed_out(pft) = currentSite%seed_out(pft) + site_seed_rain(pft)*site_disp_frac(pft) ![kg/site/day]
        end do
- 
+
     end do el_loop
 
     return
@@ -2181,33 +2265,33 @@ contains
 
   ! ============================================================================
 
-  subroutine SeedDecay( litt , currentPatch, bc_in )
+  subroutine SeedDecay( litt , currentPatch )
     !
     ! !DESCRIPTION:
     ! 1. Flux from seed pool into leaf litter pool
     ! 2. If the TRS with seedling dynamics is on (hlm_regeneration_model = 3)
     !    then we calculate seedling mortality here (i.e. flux from seedling pool
-    !    (into leaf litter pool)   
+    !    (into leaf litter pool)
     !
     ! !ARGUMENTS
     type(litter_type) :: litt
     type(fates_patch_type), intent(in) :: currentPatch ! ahb added this
-    type(bc_in_type), intent(in) :: bc_in ! ahb added this    
     !
     ! !LOCAL VARIABLES:
     integer  ::  pft
     real(r8) ::  seedling_layer_par          ! cumulative sum of PAR at the seedling layer (MJ)
-                                             ! over prior window of days defined by 
+                                             ! over prior window of days defined by
                                              ! fates_trs_seedling_mort_par_timescale
     real(r8) ::  seedling_light_mort_rate    ! daily seedling mortality rate from light stress
     real(r8) ::  seedling_h2o_mort_rate      ! daily seedling mortality rate from moisture stress
     real(r8) ::  seedling_mdds               ! moisture deficit days accumulated in the seedling layer
-   
+    real(r8) ::  total_seedling_mort_rate    ! summed seedling mortality rates
+
     !----------------------------------------------------------------------
 
-    
+
     ! 1. Seed mortality (i.e. flux from seed bank to litter)
-    
+
     ! default value from Liscke and Loffler 2006 ; making this a PFT-specific parameter
     ! decays the seed pool according to exponential model
     ! seed_decay_rate is in yr-1
@@ -2215,9 +2299,9 @@ contains
     ! Assume that decay rates are same for all chemical species
 
     !=====================================================================================
-    do pft = 1,numpft 
-    
-       ! If the TRS is switched off or the pft can't get big enough to be considered a tree 
+    do pft = 1,numpft
+
+       ! If the TRS is switched off or the pft can't get big enough to be considered a tree
        ! then use FATES default regeneration.
        if ( hlm_regeneration_model == default_regeneration .or. &
             prt_params%allom_dbh_maxheight(pft) < min_max_dbh_for_trees ) then
@@ -2229,79 +2313,87 @@ contains
        end if
 
        ! If the TRS is switched on and the pft is a tree then add non-seed reproductive biomass
-       ! to the seed decay flux. This was added to litt%seed_decay in the previously called SeedIn 
+       ! to the seed decay flux. This was added to litt%seed_decay in the previously called SeedIn
        ! subroutine
        if ( any(hlm_regeneration_model == [TRS_regeneration, TRS_no_seedling_dyn]) .and. &
             prt_params%allom_dbh_maxheight(pft) > min_max_dbh_for_trees ) then
-          
+
           litt%seed_decay(pft) = litt%seed_decay(pft) + &! From non-seed reproductive biomass (added in
                ! in the SeedIn subroutine.
                litt%seed(pft) * EDPftvarcon_inst%seed_decay_rate(pft)*years_per_day
-          
-       end if 
+
+       end if
 
 
        ! If the TRS is switched on with seedling dynamics (hlm_regeneration_model = 2)
        ! then calculate seedling mortality.
        if_trs_germ_decay: if ( hlm_regeneration_model == TRS_regeneration .and. &
             prt_params%allom_dbh_maxheight(pft) > min_max_dbh_for_trees ) then
-          
+
           !----------------------------------------------------------------------
           ! Seedling mortality (flux from seedling pool to litter)
           ! Note: The TRS uses the litt%seed_germ data struture to track seedlings
           !
           ! Step 1. Calculate the daily seedling mortality rate from light stress
           !
-          ! Calculate the cumulative light at the seedling layer over a prior number of 
+          ! Calculate the cumulative light at the seedling layer over a prior number of
           ! days determined by the "fates_tres_seedling_mort_par_timescale" parameter.
 
-          seedling_layer_par = currentPatch%sdlng_mort_par%GetMean() * megajoules_per_joule * & 
-               sec_per_day * sdlng_mort_par_timescale 
-          
+          seedling_layer_par = currentPatch%sdlng_mort_par%GetMean() * megajoules_per_joule * &
+               sec_per_day * sdlng_mort_par_timescale
+
           ! Calculate daily seedling mortality rate from light
           seedling_light_mort_rate = exp( EDPftvarcon_inst%seedling_light_mort_a(pft) * &
-               seedling_layer_par + EDPftvarcon_inst%seedling_light_mort_b(pft) ) 
-        
+               seedling_layer_par + EDPftvarcon_inst%seedling_light_mort_b(pft) )
+
           ! Step 2. Calculate the daily seedling mortality rate from moisture stress
-          
+
           ! Get the current seedling moisture deficit days (tracked as a pft-specific exponential
           ! average)
-          seedling_mdds = currentPatch%sdlng_mdd(pft)%p%GetMean()     
-          
+          seedling_mdds = currentPatch%sdlng_mdd(pft)%p%GetMean()
+
           ! Calculate seedling mortality as a function of moisture deficit days (mdd)
           ! If the seedling mmd value is below a critical threshold then moisture-based mortality is zero
+          
           if (seedling_mdds < EDPftvarcon_inst%seedling_mdd_crit(pft)) then
              seedling_h2o_mort_rate = 0.0_r8
           else
              seedling_h2o_mort_rate = EDPftvarcon_inst%seedling_h2o_mort_a(pft) * seedling_mdds**2 + &
                   EDPftvarcon_inst%seedling_h2o_mort_b(pft) * seedling_mdds + &
                   EDPftvarcon_inst%seedling_h2o_mort_c(pft)
+             ! Cap h2o mortality rate at 1, quadratic can produce values >1 for large moisture
+             ! deficit days 
+             seedling_h2o_mort_rate = min(1.0_r8, seedling_h2o_mort_rate)
           end if ! mdd threshold check
-          
+
           ! Step 3. Sum modes of mortality (including background mortality) and send dead seedlings
-          ! to litter        
-          litt%seed_germ_decay(pft) = (litt%seed_germ(pft) * seedling_light_mort_rate) + &
-               (litt%seed_germ(pft) * seedling_h2o_mort_rate) + &
-               (litt%seed_germ(pft) * EDPftvarcon_inst%background_seedling_mort(pft) &
-               * years_per_day)
-       
+          ! to litter
+          ! Cap total mortality rate at 1 to prevent negative seedling pool
+          total_seedling_mort_rate = seedling_light_mort_rate + &
+                        seedling_h2o_mort_rate + &
+                        (EDPftvarcon_inst%background_seedling_mort(pft) * years_per_day)
+          litt%seed_germ_decay(pft) = litt%seed_germ(pft) * &
+            min(1.0_r8, total_seedling_mort_rate)
+
        else
-          
+
           litt%seed_germ_decay(pft) = litt%seed_germ(pft) * &
                EDPftvarcon_inst%seed_decay_rate(pft)*years_per_day
 
        end if if_trs_germ_decay
-       
+
     enddo
-    
+
     return
   end subroutine SeedDecay
 
   ! ============================================================================
-  subroutine SeedGermination( litt, phen_stat, bc_in, currentPatch )
+
+  subroutine SeedGermination( litt, phen_stat, currentPatch )
+
     !
     ! !DESCRIPTION:
-    !  Flux from seed bank into the seedling pool    
+    !  Flux from seed bank into the seedling pool
     !
     ! !USES:
 
@@ -2309,12 +2401,12 @@ contains
     ! !ARGUMENTS
     type(litter_type) :: litt
     integer, dimension(numpft), intent(in) :: phen_stat    ! Phenological status 
-    type(bc_in_type),           intent(in) :: bc_in
-    type(fates_patch_type),        intent(in) :: currentPatch
+    type(fates_patch_type),     intent(in) :: currentPatch
+
     !
     ! !LOCAL VARIABLES:
     integer :: pft
-    real(r8), parameter ::  max_germination = 1.0_r8 ! Cap on germination rates. 
+    real(r8), parameter ::  max_germination = 1.0_r8 ! Cap on germination rates.
                                                     ! KgC/m2/yr Lishcke et al. 2009
 
     !Light and moisture-sensitive seedling emergence variables (ahb)
@@ -2330,11 +2422,6 @@ contains
     real(r8) :: seedling_emerg_rate            ! the fraction of the seed bank emerging in the current time step
     !-------------------------------------------------------------------------------------------------------------
 
-
-    ! Turning of this cap? because the cap will impose changes on proportionality
-    ! of nutrients. (RGK 02-2019)
-    !real(r8), parameter :: max_germination = 1.e6_r8  ! Force to very high number
-
     !----------------------------------------------------------------------
 
     ! germination_rate is being pulled to PFT parameter; units are 1/yr
@@ -2342,31 +2429,31 @@ contains
     ! is seed_decay_rate(p)/germination_rate(p)
     ! and thus the mortality rate (in units of individuals) is the product of
     ! that times the ratio of (hypothetical) seed mass to recruit biomass
-    
+
     !==============================================================================================
     do pft = 1,numpft
 
        ! If the TRS's seedling dynamics is switched off, then we use FATES's default approach
-       ! to germination 
+       ! to germination
        if_tfs_or_def: if ( hlm_regeneration_model == default_regeneration .or. &
             hlm_regeneration_model == TRS_no_seedling_dyn .or. &
             prt_params%allom_dbh_maxheight(pft) < min_max_dbh_for_trees ) then
 
-          litt%seed_germ_in(pft) =  min(litt%seed(pft) * EDPftvarcon_inst%germination_rate(pft), &  
+          litt%seed_germ_in(pft) =  min(litt%seed(pft) * EDPftvarcon_inst%germination_rate(pft), &
                max_germination)*years_per_day
 
           ! If TRS seedling dynamics is switched on we calculate seedling emergence (i.e. germination)
           ! as a pft-specific function of understory light and soil moisture.
        else if ( hlm_regeneration_model == TRS_regeneration .and. &
-            prt_params%allom_dbh_maxheight(pft) > min_max_dbh_for_trees ) then	    
+            prt_params%allom_dbh_maxheight(pft) > min_max_dbh_for_trees ) then
 
           ! Step 1. Calculate how germination rate is modified by understory light
-          ! This applies to photoblastic germinators (e.g. many tropical pioneers) 
+          ! This applies to photoblastic germinators (e.g. many tropical pioneers)
 
           ! Calculate mean PAR at the seedling layer (MJ m-2 day-1) over the prior 24 hours
           seedling_layer_par = currentPatch%seedling_layer_par24%GetMean() * sec_per_day * megajoules_per_joule
 
-          ! Calculate the photoblastic germination rate modifier (Eq. 3 Hanbury-Brown et al., 2022) 
+          ! Calculate the photoblastic germination rate modifier (Eq. 3 Hanbury-Brown et al., 2022)
           photoblastic_germ_modifier = seedling_layer_par / &
                (seedling_layer_par + EDPftvarcon_inst%par_crit_germ(pft))
 
@@ -2376,11 +2463,11 @@ contains
 
           ! Get running mean of soil matric potential (mm of H2O suction) at the seedling rooting depth
           ! This running mean based on pft-specific seedling rooting depth.
-          seedling_layer_smp = currentPatch%sdlng_emerg_smp(pft)%p%GetMean()    
+          seedling_layer_smp = currentPatch%sdlng_emerg_smp(pft)%p%GetMean()
 
           ! Calculate a soil wetness index (1 / -soil matric pontential (MPa) ) used by the TRS
-          ! to calculate seedling mortality from moisture stress. 
-          wetness_index = 1.0_r8 / (seedling_layer_smp * (-1.0_r8) * mpa_per_mm_suction)          
+          ! to calculate seedling mortality from moisture stress.
+          wetness_index = 1.0_r8 / (seedling_layer_smp * (-1.0_r8) * mpa_per_mm_suction)
 
           ! Step 3. Calculate the seedling emergence rate based on soil moisture and germination
           ! rate modifier (Step 1). See Eq. 4 of Hanbury-Brown et al., 2022
@@ -2389,7 +2476,10 @@ contains
           if ( seedling_layer_smp .GE. EDPftvarcon_inst%seedling_psi_emerg(pft) ) then
              seedling_emerg_rate = photoblastic_germ_modifier * EDPftvarcon_inst%a_emerg(pft) * &
                   wetness_index**EDPftvarcon_inst%b_emerg(pft)
-          else 
+             ! Cap emergence rate at 1, rate can exceed 1 for some parameter combinations,
+             ! leading to negative seed bank
+             seedling_emerg_rate = min(1.0_r8, seedling_emerg_rate )
+          else
 
              seedling_emerg_rate = 0.0_r8
 
@@ -2441,11 +2531,11 @@ contains
       integer                           :: el                 ! loop counter for element
       integer                           :: element_id         ! element index consistent with definitions in PRTGenericMod
       integer                           :: iage               ! age loop counter for leaf age bins
-      integer                           :: crowndamage        ! crown damage class of the cohort [1 = undamaged, >1 = damaged]  
+      integer                           :: crowndamage        ! crown damage class of the cohort [1 = undamaged, >1 = damaged]
       real(r8)                          :: height             ! new cohort height [m]
       real(r8)                          :: dbh                ! new cohort DBH [cm]
-      real(r8)                          :: cohort_n           ! new cohort density 
-      real(r8)                          :: l2fr               ! leaf to fineroot biomass ratio [0-1]
+      real(r8)                          :: cohort_n           ! new cohort density
+      real(r8)                          :: l2fr               ! leaf to fineroot biomass ratio [-]
       real(r8)                          :: c_leaf             ! target leaf biomass [kgC]
       real(r8)                          :: c_fnrt             ! target fine root biomass [kgC]
       real(r8)                          :: c_sapw             ! target sapwood biomass [kgC]
@@ -2462,15 +2552,16 @@ contains
       real(r8)                          :: m_struct           ! structural mass (element agnostic) [kg]
       real(r8)                          :: m_store            ! storage mass (element agnostic) [kg]
       real(r8)                          :: m_repro            ! reproductive mass (element agnostic) [kg]
-      real(r8)                          :: efleaf_coh         
-      real(r8)                          :: effnrt_coh 
-      real(r8)                          :: efstem_coh 
+      real(r8)                          :: efleaf_coh
+      real(r8)                          :: effnrt_coh
+      real(r8)                          :: efstem_coh
       real(r8)                          :: mass_avail         ! mass of each nutrient/carbon available in the seed_germination pool [kg]
-      real(r8)                          :: mass_demand        ! total mass demanded by the plant to achieve the stoichiometric 
-                                          !    targets of all the organs in the recruits. Used for both [kg per plant] and [kg per cohort] 
-      real(r8)                          :: stem_drop_fraction ! 
-      real(r8)                          :: fnrt_drop_fraction ! 
+      real(r8)                          :: mass_demand        ! total mass demanded by the plant to achieve the stoichiometric
+                                          !    targets of all the organs in the recruits. Used for both [kg per plant] and [kg per cohort]
+      real(r8)                          :: stem_drop_fraction !
+      real(r8)                          :: fnrt_drop_fraction !
       real(r8)                          :: sdlng2sap_par      ! running mean of PAR at the seedling layer [MJ/m2/day]
+      real(r8)                          :: sdlng2sap_rate     ! seedling-to-sapling transition rate factor (unitless)
       real(r8)                          :: seedling_layer_smp ! soil matric potential at seedling rooting depth [mm H2O suction]
       integer, parameter                :: recruitstatus = 1  ! whether the newly created cohorts are recruited or initialized
       integer                           :: ilayer_seedling_root ! the soil layer at seedling rooting depth
@@ -2509,7 +2600,7 @@ contains
             l2fr               = currentSite%rec_l2fr(ft, currentPatch%NCL_p)
             crowndamage        = 1 ! new recruits are undamaged
 
-            ! calculate DBH from initial height 
+            ! calculate DBH from initial height
             call h2d_allom(height, ft, dbh)
 
             ! default assumption is that leaves are on
@@ -2544,8 +2635,8 @@ contains
                ! whenever the elongation factor is non-zero.  If the elongation factor is zero, then leaves are in
                ! the "off" state.
                if (efleaf_coh > 0.0_r8) then
-                  leaf_status = leaves_on 
-               else 
+                  leaf_status = leaves_on
+               else
                   leaf_status = leaves_off
                end if
             end select
@@ -2616,12 +2707,16 @@ contains
                      sdlng2sap_par = currentPatch%sdlng2sap_par%GetMean()*     &
                         sec_per_day*megajoules_per_joule
 
-                     mass_avail = currentPatch%area*                           &
-                        currentPatch%litter(el)%seed_germ(ft)*                 & 
-                        EDPftvarcon_inst%seedling_light_rec_a(ft)*             &
-                        sdlng2sap_par**EDPftvarcon_inst%seedling_light_rec_b(ft) 
+                     sdlng2sap_rate = EDPftvarcon_inst%seedling_light_rec_a(ft)*             &
+                        sdlng2sap_par**EDPftvarcon_inst%seedling_light_rec_b(ft)
 
-                     ! If soil moisture is below pft-specific seedling  moisture stress threshold the 
+                     ! If the seedling to sapling transition rate exceeds 1, 
+                     ! cap at 1 (prevent seed_germ from going negative)
+                     mass_avail = currentPatch%area*                           &
+                        currentPatch%litter(el)%seed_germ(ft)*                 &
+                        min(1.0_r8, sdlng2sap_rate)
+
+                     ! If soil moisture is below pft-specific seedling  moisture stress threshold the
                      ! recruitment does not occur.
                      ilayer_seedling_root = minloc(abs(bc_in%z_sisl(:) -       &
                         EDPftvarcon_inst%seedling_root_depth(ft)), dim=1)
@@ -2630,7 +2725,7 @@ contains
 
                      if (seedling_layer_smp < EDPftvarcon_inst%seedling_psi_crit(ft)) then
                         mass_avail = 0.0_r8
-                     end if 
+                     end if
 
                   end if ! End use TRS with seedling dynamics
 
@@ -2687,9 +2782,9 @@ contains
                      m_repro  = 0._r8
                   end select
 
-                  
+
                   select case(hlm_parteh_mode)
-                  case (prt_carbon_allom_hyp, prt_cnp_flex_allom_hyp)
+                  case (carbon_only,carbon_nitrogen_phosphorus)
 
                      ! put all of the leaf mass into the first bin
                      call SetState(prt, leaf_organ, element_id, m_leaf, 1)
@@ -2729,8 +2824,9 @@ contains
                      currentPatch%litter(el)%seed_germ(ft) =                   &
                      currentPatch%litter(el)%seed_germ(ft) - cohort_n / currentPatch%area *   &
                      (m_struct + m_leaf + m_fnrt + m_sapw + m_store + m_repro)
+                     
                   end if
-                  
+
                end do
 
                ! cycle through the initial conditions, and makes sure that they are all initialized
@@ -2844,7 +2940,7 @@ contains
     site_mass => currentSite%mass_balance(element_pos(element_id))
 
     ! Transfer litter from turnover of living plants
-    
+
     currentCohort => currentPatch%shortest
     do while(associated(currentCohort))
 
@@ -2855,9 +2951,9 @@ contains
        store_m_turnover  = currentCohort%prt%GetTurnover(store_organ,element_id)
        fnrt_m_turnover   = currentCohort%prt%GetTurnover(fnrt_organ,element_id)
        repro_m_turnover  = currentCohort%prt%GetTurnover(repro_organ,element_id)
-       
 
-       
+
+
        store_m         = currentCohort%prt%GetState(store_organ,element_id)
        fnrt_m          = currentCohort%prt%GetState(fnrt_organ,element_id)
        repro_m         = currentCohort%prt%GetState(repro_organ,element_id)
@@ -2923,11 +3019,12 @@ contains
             elflux_diags%root_litter_input(pft) +  &
             (fnrt_m_turnover + store_m_turnover ) * currentCohort%n
 
-       ! send the part of the herbivory flux that doesn't go to litter to the atmosphere
+       ! send the part of the herbivory flux that doesn't go to litter to the atmosphere (and also for tracking)
 
        site_mass%herbivory_flux_out = &
             site_mass%herbivory_flux_out + &
             leaf_herbivory * (1._r8 - herbivory_element_use_efficiency) * currentCohort%n
+
 
        ! Assumption: turnover from deadwood and sapwood are lumped together in CWD pool
 
@@ -3098,10 +3195,6 @@ contains
                (leaf_m + fnrt_m + store_m ) * &
                (dead_n_ilogging+dead_n_dlogging) *currentPatch%area
 
-          currentSite%resources_management%trunk_product_site = &
-               currentSite%resources_management%trunk_product_site + &
-               trunk_wood * logging_export_frac * currentPatch%area
-
           do c = 1,ncwd
              currentSite%resources_management%delta_litter_stock  = &
                   currentSite%resources_management%delta_litter_stock + &
@@ -3265,16 +3358,16 @@ contains
     enddo
 
   end subroutine CWDOut
-  
+
   subroutine UpdateRecruitL2FR(csite)
-    
+
 
     ! When CNP is active, the l2fr (target leaf to fine-root biomass multiplier)
     ! is dynamic. We therefore update what the l2fr for recruits
     ! are, taking an exponential moving average of all plants that
     ! are within recruit size limitations (less than recruit size + delta)
     ! and less than the max_count cohort.
-    
+
     type(ed_site_type) :: csite
     type(fates_patch_type), pointer :: cpatch
     type(fates_cohort_type), pointer :: ccohort
@@ -3288,11 +3381,11 @@ contains
     real(r8), parameter :: max_delta = 5.0_r8  ! dbh tolerance, cm, consituting a recruit
     real(r8), parameter :: smth_wgt = 1._r8/300.0_r8
     integer, parameter :: max_count = 3
-    
+
     ! Difference in dbh (cm) to consider a plant was recruited fairly recently
 
-    if(hlm_parteh_mode .ne. prt_cnp_flex_allom_hyp) return
-    
+    if (hlm_parteh_mode /= carbon_nitrogen_phosphorus) return
+
     rec_n(1:numpft,1:nclmax) = 0._r8
     rec_l2fr0(1:numpft,1:nclmax) = 0._r8
 
@@ -3300,7 +3393,7 @@ contains
     do while(associated(cpatch))
 
        rec_count(1:numpft,1:nclmax) = 0
-       
+
        ccohort => cpatch%shortest
        cloop: do while(associated(ccohort))
 
@@ -3349,16 +3442,16 @@ contains
     integer  :: ft                       ! functional type index
     integer  :: cl                       ! canopy layer index
     real(r8) :: rec_l2fr_pft             ! Actual l2fr of a pft in it's patch
-    
+
     ! Update the total plant stoichiometry of a new recruit, based on the updated
     ! L2FR values
 
-    if(hlm_parteh_mode .ne. prt_cnp_flex_allom_hyp) return
-    
+    if (hlm_parteh_mode /= carbon_nitrogen_phosphorus) return
+
     cpatch => csite%youngest_patch
     do while(associated(cpatch))
        cl = cpatch%ncl_p
-       
+
        do ft = 1,numpft
           rec_l2fr_pft = csite%rec_l2fr(ft,cl)
           cpatch%nitr_repro_stoich(ft) = &
@@ -3374,15 +3467,15 @@ contains
           ccohort%pc_repro = NewRecruitTotalStoichiometry(ccohort%pft,rec_l2fr_pft,phosphorus_element)
           ccohort => ccohort%taller
        end do cloop
-       
+
        cpatch => cpatch%older
     end do
-       
+
     return
   end subroutine UpdateRecruitStoich
 
   ! ======================================================================
-  
+
   subroutine SetRecruitL2FR(csite)
 
 
@@ -3390,9 +3483,9 @@ contains
     type(fates_patch_type), pointer :: cpatch
     type(fates_cohort_type), pointer :: ccohort
     integer :: ft,cl
-    
-    if(hlm_parteh_mode .ne. prt_cnp_flex_allom_hyp) return
-    
+
+    if (hlm_parteh_mode /= carbon_nitrogen_phosphorus) return
+
     cpatch => csite%youngest_patch
     do while(associated(cpatch))
        ccohort => cpatch%shortest
@@ -3409,7 +3502,7 @@ contains
 
        cpatch => cpatch%older
     end do
-    
+
     return
   end subroutine SetRecruitL2FR
 

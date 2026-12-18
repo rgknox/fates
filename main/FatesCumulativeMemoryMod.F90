@@ -70,60 +70,60 @@ contains
       ! Update moisture-related memory variables.
       call UpdateMemoryMoisture(currentSite,bc_in)
 
+      return
    end subroutine UpdateCumulativeMemoryVars
 
-
-
-
-
+   ! ====================================================================
 
    subroutine UpdatePhenologyDate(currentSite)
-      !---~---
-      !   This sub-routine simply updates the number of elapsed days in this simulation.
-      ! The first day of the simulation is 1, and it continues monotonically, 
-      ! indefinitely.
-      !---~---
+     !---~---
+     !   This sub-routine update the number of days since last flushing
+     !    and abscission events, as well as updating the monotonicaly
+     !    increasing model day (the latter is tracked here and not
+     !    accepted from hlm_model_day, because we want continuity across
+     !    restarts.
+     !---~---
 
-      ! Arguments
-      type(ed_site_type), intent(inout), target :: currentSite
-      ! Local variables
-      integer :: ipft          ! PFT index
+     ! Arguments
+     type(ed_site_type), intent(inout), target :: currentSite
 
-      !---~---
-      !    Advance elapsed time, by using the host land model variable. The only reason
-      ! this is a site variable instead of a global variable is that we need to save this
-      ! information to the restart file, and we do not have global scalars in the restart
-      ! file. This value starts at zero and increases indefinitely.
-      !---~---
-      currentSite%phen_model_date = floor(hlm_model_day)
+     ! Local variables
+     integer :: ipft          ! PFT index
 
-
-      !   Update the number of days since last flushing and abscission events. This is
-      ! done for deciduous PFTs only. 
-      do ipft = 1, numpft
-         select case (prt_params%phen_leaf_habit(ipft))
-         case (ihard_season_decid,ihard_stress_decid,isemi_stress_decid)
-            !---~---
-            !    Update the number of days since last flushing and abscission events, by
-            ! using the current date and the dates of the last events.  Note that we no
-            ! longer need to check whether this is the beginning of the simulation, 
-            ! because the cold start initialisation already fixes the dates of the last
-            ! event to be prior to the beginning of the simulation.
-            !---~---
-            currentSite%ndaysleafoff(ipft) = &
-               currentSite%phen_model_date - currentSite%leafoffdate(ipft)
-            currentSite%ndaysleafon (ipft) = &
-               currentSite%phen_model_date - currentSite%leafondate (ipft)
-         end select
-      end do
-      !---~---
-
+     !---~---
+     !    Advance elapsed time, by using the host land model variable. The only reason
+     ! this is a site variable instead of a global variable is that we need to save this
+     ! information to the restart file, and we do not have global scalars in the restart
+     ! file. This value starts at zero and increases indefinitely.
+     !---~---
+     currentSite%phen_model_date = floor(hlm_model_day)
+     
+     
+     !   Update the number of days since last flushing and abscission events. This is
+     ! done for deciduous PFTs only. 
+     do ipft = 1, numpft
+        select case (prt_params%phen_leaf_habit(ipft))
+        case (ihard_season_decid,ihard_stress_decid,isemi_stress_decid)
+           !---~---
+           !    Update the number of days since last flushing and abscission events, by
+           ! using the current date and the dates of the last events.  Note that we no
+           ! longer need to check whether this is the beginning of the simulation, 
+           ! because the cold start initialisation already fixes the dates of the last
+           ! event to be prior to the beginning of the simulation.
+           !---~---
+           currentSite%ndaysleafoff(ipft) = &
+                currentSite%phen_model_date - currentSite%leafoffdate(ipft)
+           currentSite%ndaysleafon (ipft) = &
+                currentSite%phen_model_date - currentSite%leafondate (ipft)
+        end select
+     end do
+     !---~---
+     
+     return
+     
    end subroutine UpdatePhenologyDate
 
-
-
-
-
+   ! =================================================
 
    subroutine UpdateCumulativeThermal(currentSite,bc_in)
       !---~---
@@ -167,13 +167,10 @@ contains
       currentSite%vegtemp_memory(2:num_vegtemp_mem) = currentSite%vegtemp_memory(1:num_vegtemp_mem-1)
       currentSite%vegtemp_memory(1) = temp_in_C
 
-
+      return
    end subroutine UpdateCumulativeThermal
 
-
-
-
-
+   ! ======================================================
 
    subroutine UpdateMemoryMoisture(currentSite,bc_in)
       !---~---
@@ -247,6 +244,6 @@ contains
          end do root_loop
       end do pft_memory_loop
 
-
+      return
    end subroutine UpdateMemoryMoisture
 end module FatesCumulativeMemoryMod
