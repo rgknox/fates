@@ -28,8 +28,8 @@ module EDMainMod
   use FatesInterfaceTypesMod        , only : numpft
   use FatesInterfaceTypesMod        , only : hlm_use_nocomp
   use FatesInterfaceTypesMod        , only : ZeroBCOutCarbonFluxes
-  use PRTGenericMod            , only : prt_carbon_allom_hyp
-  use PRTGenericMod            , only : prt_cnp_flex_allom_hyp
+  use PRTGenericMod            , only : carbon_only
+  use PRTGenericMod            , only : carbon_nitrogen_phosphorus
   use PRTGenericMod            , only : nitrogen_element
   use PRTGenericMod            , only : phosphorus_element
   use EDCohortDynamicsMod      , only : terminate_cohorts
@@ -58,6 +58,7 @@ module EDMainMod
   use FatesSoilBGCFluxMod      , only : EffluxIntoLitterPools
   use FatesSoilBGCFluxMod      , only : PrepNutrientAquisitionBCs
   use FatesSoilBGCFluxMod      , only : PrepCH4BCs
+  use FatesSoilBGCFluxMod      , only : ZeroSoilLitterFluxes
   use SFMainMod                , only : DailyFireModel
   use FatesSizeAgeTypeIndicesMod, only : get_age_class_index
   use FatesSizeAgeTypeIndicesMod, only : coagetype_class_index
@@ -74,6 +75,9 @@ module EDMainMod
   use PRTGenericMod            , only : element_pos
   use EDTypesMod               , only : phen_dstat_moiston
   use EDTypesMod               , only : phen_dstat_timeon
+  use EDTypesMod               , only : phen_dstat_timeoff
+  use EDTypesMod               , only : phen_dstat_moistoff
+  use EDTypesMod               , only : phen_dstat_pshed
   use FatesConstantsMod        , only : itrue,ifalse
   use FatesConstantsMod        , only : primaryland, secondaryland
   use FatesConstantsMod        , only : n_landuse_cats  
@@ -111,6 +115,7 @@ module EDMainMod
   use EDPftvarcon,            only : EDPftvarcon_inst
   use FatesHistoryInterfaceMod, only : fates_hist
   use FatesLandUseChangeMod,  only: FatesGrazing
+  use FatesCumulativeMemoryMod, only : UpdateCumulativeMemoryVars
 
   ! CIME Globals
   use shr_log_mod         , only : errMsg => shr_log_errMsg
@@ -173,6 +178,12 @@ contains
     end do
     call currentSite%flux_diags%ZeroFluxDiags()
 
+    call ZeroSoilLitterFluxes(bc_out)
+    
+    ! Call a routine that will compute cumulative variables and "memory" averages for 
+    ! a suite of variables. These variables are mostly used for leaf phenology, but they
+    ! may be useful for other components (disturbances, mortality, management).
+    call UpdateCumulativeMemoryVars(currentSite,bc_in)
     
     ! Call a routine that simply identifies if logging should occur
     ! This is limited to a global event until more structured event handling is enabled
@@ -328,7 +339,13 @@ contains
     ! Final instantaneous mass balance check
     call TotalBalanceCheck(currentSite,5)
 
-    
+    ! This call can come earlier in the call sequence. We keep
+    ! it here temporarily to prevent issues with b4b-ness.
+    ! We lose some precision in litter fluxes during disturbance
+    ! since we have to re-scale litter fluxes when the areas
+    ! of patches change. 
+    call FluxIntoLitterPools(currentsite, bc_in, bc_out)
+
   end subroutine ed_ecosystem_dynamics
 
   !-------------------------------------------------------------------------------!
@@ -425,8 +442,6 @@ contains
     !-----------------------------------------------------------------------
 
     current_fates_landuse_state_vector = currentSite%get_current_landuse_statevector()
-
-    
 
     ! Patch level biomass are required for C-based harvest
     call get_harvestable_carbon(currentSite, bc_in%site_area, bc_in%hlm_harvest_catnames, harvestable_forest_c)
@@ -555,15 +570,16 @@ contains
              
 
              ! allow herbivores to graze
-             call FatesGrazing(currentCohort%prt, ft, currentPatch%land_use_label, currentCohort%height)
+             
+             call FatesGrazing(currentCohort%prt, ft, currentPatch%land_use_label, currentCohort%height,currentCohort%npp_acc, &
+                  currentCohort%treelai)
 
              ! Conduct Maintenance Turnover (parteh)
              if(debug) call currentCohort%prt%CheckMassConservation(ft,3)
-             if(any(currentSite%dstatus(ft) == [phen_dstat_moiston,phen_dstat_timeon])) then
-                is_drought = .false.
-             else
-                is_drought = .true.
-             end if
+
+             ! check phenology status to determine if we have drought conditions
+             is_drought = any(currentSite%phen_status(ft) == &
+                  [phen_dstat_timeoff,phen_dstat_moistoff,phen_dstat_pshed])
 
              call PRTMaintTurnover(currentCohort%prt,ft, currentCohort%canopy_layer,is_drought)
              
@@ -647,8 +663,8 @@ contains
           ! Update the mass balance tracking for the daily nutrient uptake flux
           ! Then zero out the daily uptakes, they have been used
 
-          
-          call EffluxIntoLitterPools(currentSite, currentPatch, currentCohort, bc_in )
+          ! Add efflux to the bc_out flux pools
+          call EffluxIntoLitterPools(currentSite, currentPatch, currentCohort, bc_in, bc_out )
 
           if(element_pos(nitrogen_element)>0) then
              ! Mass balance for N uptake
@@ -739,7 +755,7 @@ contains
    ! Update history diagnostics related to Nutrients (if any)
    ! -----------------------------------------------------------------------------
    select case(hlm_parteh_mode)
-   case (prt_cnp_flex_allom_hyp)
+   case (carbon_nitrogen_phosphorus)
       call fates_hist%update_history_nutrflux(currentSite)
    end select
    
@@ -775,20 +791,12 @@ contains
        
        call GenerateDamageAndLitterFluxes( currentSite, currentPatch)
 
-       call PreDisturbanceLitterFluxes( currentSite, currentPatch, bc_in)
+       call PreDisturbanceLitterFluxes( currentSite, currentPatch, bc_in, bc_out)
 
        call PreDisturbanceIntegrateLitter(currentPatch )
 
        currentPatch => currentPatch%older
     enddo
-
-
-    ! RGK: This call is unecessary for CLM coupling. I believe we
-    ! can remove it completely if/when this call is added in ELM to 
-    ! subroutine UpdateLitterFluxes(this,bounds_clump) in elmfates_interfaceMod.F90
-
-    call FluxIntoLitterPools(currentsite, bc_in, bc_out)
-
 
     ! Update cohort number.
     ! This needs to happen after the CWD_input and seed_input calculations as they
@@ -828,10 +836,14 @@ contains
     type(bc_out_type)  , intent(inout)    :: bc_out
     logical,intent(in)                    :: is_restarting ! is this called during restart read?
     !
+    real(r8) :: biomass_stock   ! total biomass   in Kg/site    
+    real(r8) :: litter_stock    ! total litter    in Kg/site
+    real(r8) :: seed_stock      ! total seed mass in Kg/site
+    real(r8) :: total_stock     ! total ED carbon in Kg/site
+
     ! !LOCAL VARIABLES:
     type (fates_patch_type) , pointer :: currentPatch
     type(site_massbal_type), pointer :: site_cmass
-    real(r8) :: total_stock  ! dummy variable for receiving from sitemassstock
     !-----------------------------------------------------------------------
 
     site_cmass => currentSite%mass_balance(element_pos(carbon12_element))
@@ -860,6 +872,9 @@ contains
 
     call TotalBalanceCheck(currentSite,final_check_id,is_restarting=is_restarting)
 
+    call SiteMassStock(currentSite,1,total_stock,biomass_stock,litter_stock,seed_stock)
+    bc_out%fates_total_carbon_site = total_stock
+    
     ! Update recruit L2FRs based on new canopy position
     call SetRecruitL2FR(currentSite)
     
@@ -1030,7 +1045,7 @@ contains
           error_frac      = 0.0_r8
        end if
 
-       if ( error_frac > 10e-6_r8 .or. (error /= error) ) then
+       if ( error_frac > 10e-6_r8 ) then
           write(fates_log(),*) 'mass balance error detected'
           write(fates_log(),*) 'element type (see PRTGenericMod.F90): ',element_list(el)
           write(fates_log(),*) 'error fraction relative to biomass stock: ',error_frac

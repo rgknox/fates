@@ -53,6 +53,7 @@ module EDInitMod
   use EDTypesMod                , only : phen_dstat_moistoff
   use EDTypesMod                , only : phen_cstat_notcold
   use EDTypesMod                , only : phen_dstat_moiston
+  use EDTypesMod                , only : phen_estat_evergreen
   use FatesInterfaceTypesMod         , only : bc_in_type,bc_out_type
   use FatesInterfaceTypesMod         , only : hlm_use_planthydro
   use FatesInterfaceTypesMod         , only : hlm_use_inventory_init
@@ -66,6 +67,7 @@ module EDInitMod
   use FatesInterfaceTypesMod         , only : nlevcoage
   use FatesInterfaceTypesMod         , only : nlevdamage
   use FatesInterfaceTypesMod         , only : hlm_use_nocomp
+  use FatesInterfaceTypesMod         , only : hlm_use_dbh_init
   use FatesInterfaceTypesMod         , only : nlevage
   use FatesAllometryMod         , only : h2d_allom
   use FatesAllometryMod         , only : h_allom
@@ -79,8 +81,8 @@ module EDInitMod
   use FatesAllometryMod         , only : carea_allom
   use PRTGenericMod             , only : StorageNutrientTarget
   use FatesInterfaceTypesMod,      only : hlm_parteh_mode
-  use PRTGenericMod,          only : prt_carbon_allom_hyp
-  use PRTGenericMod,          only : prt_cnp_flex_allom_hyp
+  use PRTGenericMod,          only : carbon_only
+  use PRTGenericMod,          only : carbon_nitrogen_phosphorus
   use PRTGenericMod,          only : prt_vartypes
   use PRTGenericMod,          only : leaf_organ
   use PRTGenericMod,          only : fnrt_organ
@@ -295,20 +297,15 @@ contains
 
     ! PHENOLOGY
 
-    site_in%cstatus          = fates_unset_int    ! are leaves in this pixel on or off?
-    site_in%dstatus(:)       = fates_unset_int
-    site_in%grow_deg_days    = nan  ! growing degree days
+    site_in%phen_status(:)   = fates_unset_int  ! are leaves in this pixel on or off?
+    site_in%grow_deg_days(:) = nan              ! growing degree days
     site_in%snow_depth       = nan
-    site_in%nchilldays       = fates_unset_int
-    site_in%ncolddays        = fates_unset_int
-    site_in%cleafondate      = fates_unset_int  ! doy of leaf on (cold)
-    site_in%cleafoffdate     = fates_unset_int  ! doy of leaf off (cold)
-    site_in%dleafondate(:)   = fates_unset_int  ! doy of leaf on (drought)
-    site_in%dleafoffdate(:)  = fates_unset_int  ! doy of leaf off (drought)
-    site_in%cndaysleafon     = fates_unset_int  ! days since leaf on (cold)
-    site_in%cndaysleafoff    = fates_unset_int  ! days since leaf off (cold)
-    site_in%dndaysleafon(:)  = fates_unset_int  ! days since leaf on (drought)
-    site_in%dndaysleafoff(:) = fates_unset_int  ! days since leaf off (drought)
+    site_in%nchilldays(:)    = fates_unset_int  ! number of chilling days
+    site_in%ncolddays(:)     = fates_unset_int  ! number of cold days
+    site_in%leafondate(:)    = fates_unset_int  ! doy of last leaf flushing event
+    site_in%leafoffdate(:)   = fates_unset_int  ! doy of last leaf abscission event
+    site_in%ndaysleafon(:)   = fates_unset_int  ! days since last leaf flushing
+    site_in%ndaysleafoff(: ) = fates_unset_int  ! days since last leaf abscission
     site_in%elong_factor(:)  = nan              ! Elongation factor (0 - full abscission; 1 - fully flushed)
 
     site_in%liqvol_memory(:,:)  = nan
@@ -417,6 +414,12 @@ contains
     site_in%resources_management%harvest_debt = 0.0_r8
     site_in%resources_management%harvest_debt_sec = 0.0_r8
 
+    ! rxfire vars:
+
+    site_in%rxfire_area_fuel = 0.0_r8
+    site_in%rxfire_area_fi = 0.0_r8
+    site_in%rxfire_area_final = 0.0_r8
+
     ! canopy spread
     site_in%spread = 0._r8
 
@@ -443,6 +446,7 @@ contains
     ! !USES:
     use EDParamsMod, only : crop_lu_pft_vector
     use EDParamsMod, only : max_nocomp_pfts_by_landuse
+    use FatesConstantsMod, only : fates_unset_luh
     !
     ! !ARGUMENTS
 
@@ -452,6 +456,7 @@ contains
     !
     ! !LOCAL VARIABLES:
     integer  :: s
+    integer  :: estat      ! evergreen phenology flag
     integer  :: cstat      ! cold status phenology flag
     real(r8) :: GDD
     integer  :: dstat      ! drought status phenology flag
@@ -473,6 +478,7 @@ contains
     integer  :: i_landusetype
     real(r8) :: temp_vec(numpft)  ! temporary vector
     integer  :: i_pftcount
+    logical  :: missing_found     ! missing LUH data found flag
     !----------------------------------------------------------------------
 
 
@@ -483,15 +489,16 @@ contains
 
     if ( hlm_is_restart == ifalse ) then
 
-       GDD      = 30.0_r8
-       cleafon  = 100
-       cleafoff = 300
+       GDD        = 30.0_r8
+       cleafon    = 100
+       cleafoff   = 300
        cndleafon  = 0
        cndleafoff = 0
-       cstat    = phen_cstat_notcold     ! Leaves are on
-       dstat    = phen_dstat_moiston     ! Leaves are on
-       dleafoff = 300
-       dleafon  = 100
+       estat      = phen_estat_evergreen
+       cstat      = phen_cstat_notcold     ! Leaves are on
+       dstat      = phen_dstat_moiston     ! Leaves are on
+       dleafoff   = 300
+       dleafon    = 100
        dndleafon  = 0
        dndleafoff = 0
        liqvolmem  = 0.5_r8 
@@ -499,28 +506,46 @@ contains
        elong_factor = 1._r8
 
        do s = 1,nsites
-          sites(s)%nchilldays    = 0
-          sites(s)%ncolddays     = 0        ! recalculated in phenology
+          sites(s)%nchilldays(1:numpft)    = 0
+          sites(s)%ncolddays(1:numpft)     = 0        ! recalculated in phenology
                                             ! immediately, so yes this
                                             ! is memory-less, but needed
                                             ! for first value in history file
           sites(s)%phen_model_date         = 0
-          sites(s)%cleafondate             = cleafon    - hlm_day_of_year
-          sites(s)%cleafoffdate            = cleafoff   - hlm_day_of_year
-          sites(s)%cndaysleafon            = cndleafon
-          sites(s)%cndaysleafoff           = cndleafoff
-          sites(s)%dleafoffdate (1:numpft) = dleafoff   - hlm_day_of_year
-          sites(s)%dleafondate  (1:numpft) = dleafon    - hlm_day_of_year
-          sites(s)%dndaysleafon (1:numpft) = dndleafon
-          sites(s)%dndaysleafoff(1:numpft) = dndleafoff
-          sites(s)%grow_deg_days   = GDD
+          sites(s)%grow_deg_days(1:numpft) = GDD
 
           sites(s)%liqvol_memory(1:numWaterMem,1:numpft) = liqvolmem
           sites(s)%smp_memory(1:numWaterMem,1:numpft) = smpmem
           sites(s)%vegtemp_memory(1:num_vegtemp_mem) = 0._r8
 
-          sites(s)%cstatus = cstat
-          sites(s)%dstatus(1:numpft) = dstat
+          do ft = 1, numpft
+             ! These must be updated once the new parameter is integrated to FATES.
+
+             select case (prt_params%phen_leaf_habit(ft))
+             case (ievergreen)
+                ! Evergreens. These variables are not used, set them to any state
+                sites(s)%phen_status (ft) = estat
+                sites(s)%leafondate  (ft) = cleafon    - hlm_day_of_year
+                sites(s)%leafoffdate (ft) = cleafoff   - hlm_day_of_year
+                sites(s)%ndaysleafon (ft) = 0
+                sites(s)%ndaysleafoff(ft) = 0
+             case (ihard_season_decid)
+                ! Cold deciduous
+                sites(s)%phen_status (ft) = cstat
+                sites(s)%leafondate  (ft) = cleafon    - hlm_day_of_year
+                sites(s)%leafoffdate (ft) = cleafoff   - hlm_day_of_year
+                sites(s)%ndaysleafon (ft) = cndleafon
+                sites(s)%ndaysleafoff(ft) = cndleafoff
+             case (ihard_stress_decid,isemi_stress_decid)
+                ! Drought deciduous
+                sites(s)%phen_status (ft) = dstat
+                sites(s)%leafondate  (ft) = dleafon    - hlm_day_of_year
+                sites(s)%leafoffdate (ft) = dleafoff   - hlm_day_of_year
+                sites(s)%ndaysleafon (ft) = dndleafon
+                sites(s)%ndaysleafoff(ft) = dndleafoff
+             end select
+          end do
+
           sites(s)%elong_factor(1:numpft) = elong_factor
 
           sites(s)%NF         = 0.0_r8
@@ -543,8 +568,18 @@ contains
                 ! where pft_areafrac_lu is the area of land in each HLM PFT and land use type (from surface dataset)
                 ! hlm_pft_map is the area of that land in each FATES PFT (from param file)
 
-                ! First check for NaNs in bc_in(s)%pft_areafrac_lu. If so, make everything bare ground.
-                if ( .not. (any( isnan( bc_in(s)%pft_areafrac_lu (:,:) )) .or. isnan( bc_in(s)%baregroundfrac))) then
+                ! First check for missing values in bc_in(s)%pft_areafrac_lu are NaNs.  If not check if the 
+                ! missing values are -999.0.
+                missing_found = .false.
+                if ( any(isnan(bc_in(s)%pft_areafrac_lu(:,:))) .or. isnan(bc_in(s)%baregroundfrac) ) then
+                   missing_found = .true.
+                elseif ( any(abs(bc_in(s)%pft_areafrac_lu (:,:) - fates_unset_luh) < nearzero) .or. &
+                         (abs(bc_in(s)%baregroundfrac - fates_unset_luh) < nearzero) )  then
+                   missing_found = .true.
+                endif
+
+                ! If no missing data found, then calculate the area_pft as normal.  Otherwise make everything bareground.
+                if (.not. missing_found) then
                    do i_landusetype = 1, n_landuse_cats
                       if (.not. is_crop(i_landusetype)) then
                          do hlm_pft = 1,size( EDPftvarcon_inst%hlm_pft_map,2)
@@ -560,6 +595,7 @@ contains
                    end do
 
                    sites(s)%area_bareground = bc_in(s)%baregroundfrac
+
                 else
                    !if ( all( isnan( bc_in(s)%pft_areafrac_lu (:,:))) .and. isnan(bc_in(s)%baregroundfrac)) then
                       ! if given all NaNs, then make everything bare ground
@@ -1204,7 +1240,7 @@ contains
       ! if any pfts are starting with a non-recruitment size then the whole site
       ! needs the inventory type of spread 
       do pft = 1, numpft
-         if (EDPftvarcon_inst%initd(pft) < 0.0_r8) then   
+         if (hlm_use_dbh_init .eq. itrue) then   
             site_in%spread = init_spread_inventory
          end if
       end do
@@ -1257,7 +1293,7 @@ contains
                ! use built-in phenology
                phen_select: select case (prt_params%phen_leaf_habit(pft))
                case (ihard_season_decid)
-                  if ( any(site_in%cstatus == [phen_cstat_nevercold, phen_cstat_iscold]) ) then 
+                  if ( any(site_in%phen_status(pft) == [phen_cstat_nevercold, phen_cstat_iscold]) ) then 
                      ! Cold deciduous, off season, assume complete abscission
                      efleaf_coh = 0.0_r8
                      effnrt_coh = 1.0_r8 - fnrt_drop_fraction 
@@ -1295,13 +1331,6 @@ contains
                end select phen_select
             end if if_spmode 
 
-            ! If EDPftvarcon_inst%initd is positive, then it is interpreted as
-            ! initial recruit density (stems/m2)
-            ! If EDPftvarcon_inss%initd is negative, then it is interpreted as
-            ! the initial DBH of the plant, and that the canopy is closed
-            ! at one layer. However, this is only possible in nocomp since
-            ! each PFT has its own patch area, and we don't have to assume
-            ! the differences in coverage.
 
             if_fullfates: if (hlm_use_nocomp .eq. ifalse) then
 
@@ -1315,8 +1344,8 @@ contains
                
             else ! We are in a nocomp simulation 
 
-               ! interpret as initial density and calculate diameter
-               if_init_dens: if (EDPftvarcon_inst%initd(pft) > nearzero) then  
+               ! Use initial density and calculate diameter
+               if_init_dens: if (hlm_use_dbh_init .eq. ifalse) then  
 
                   cohort_n = EDPftvarcon_inst%initd(pft)*patch_in%area
                   ! in nocomp mode we only have one PFT per patch
@@ -1333,9 +1362,9 @@ contains
                   ! calculate the plant diameter from height
                   call h2d_allom(height, pft, dbh)
 
-               else ! interpret as initial diameter and calculate density 
+               else ! Use initial diameter and calculate density 
 
-                  dbh = abs(EDPftvarcon_inst%initd(pft))
+                  dbh = EDPftvarcon_inst%initdbh(pft)
 
                   ! calculate crown area of a single plant
                   call carea_allom(dbh, 1.0_r8, site_in%spread, pft, crown_damage,  &
@@ -1426,7 +1455,7 @@ contains
                end select
 
                select case(hlm_parteh_mode)
-               case (prt_carbon_allom_hyp, prt_cnp_flex_allom_hyp )
+               case (carbon_only, carbon_nitrogen_phosphorus)
                   ! Put all of the leaf mass into the first bin
                   call SetState(prt, leaf_organ, element_id, m_leaf, 1)
                   do iage = 2,nleafage
