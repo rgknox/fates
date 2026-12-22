@@ -935,7 +935,8 @@ contains
     ! [kgC/ha/day]*[ha/m2]*[day/s] = [kg/m2/s]     
     bc_out%fire_closs_to_atm_si = sum(site_cmass%burn_flux_to_atm(:)) * area_inv * days_per_sec
     bc_out%grazing_closs_to_atm_si = site_cmass%herbivory_flux_out * area_inv * days_per_sec
-
+    bc_out%funghr_si = site_cmass%funghr_out * area_inv * days_per_sec
+    
   end subroutine ed_update_site
 
   !-------------------------------------------------------------------------------!
