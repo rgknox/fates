@@ -5258,11 +5258,12 @@ contains
 
             hio_hr_si(io_si)  = hio_hr_si(io_si) + cwdfung_hr
             hio_nep_si(io_si) = hio_nep_si(io_si) + cwdfung_hr
-            hio_hr_cwdfung_si(io_si) = hio_hr_cwdfung_si(io_si) + cwdfung_hr
             
             cpatch => cpatch%younger
          end do
 
+         hio_hr_cwdfung_si(io_si) = sites(s)%mass_balance(element_pos(carbon12_element))%funghr_out*area_inv*days_per_sec
+         
          sum_area_rad = sum(age_area_rad(:))
 
          if_anyrad: if(sum_area_rad < nearzero .or. &
